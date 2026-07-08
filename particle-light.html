@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Core — Hand Controlled</title>
+<style>
+  html, body { margin:0; height:100%; background:#020308; overflow:hidden;
+    font-family:Consolas, "SF Mono", Menlo, monospace; }
+  canvas { display:block; }
+  #scene { position:fixed; inset:0; z-index:1; }
+  #fx {
+    position:fixed; inset:0; z-index:4; pointer-events:none;
+    background:
+      repeating-linear-gradient(0deg, rgba(120,220,255,.022) 0 1px, transparent 1px 4px),
+      radial-gradient(ellipse at center, transparent 52%, rgba(2,6,16,.6) 100%);
+  }
+  #hand  { position:fixed; inset:0; z-index:5; pointer-events:none; }
+  video  { display:none; }
+
+  #hud { position:fixed; top:18px; left:22px; z-index:10; color:#bfe6ff; user-select:none; }
+  #hud h1 { margin:0; font-size:15px; font-weight:700; letter-spacing:6px; color:#d8f4ff;
+    text-shadow:0 0 14px rgba(60,200,255,.9); }
+  #hud small { display:block; margin-top:2px; font-size:9px; letter-spacing:3px; color:#3f8fb8; }
+  #mode {
+    display:inline-block; margin-top:10px; padding:3px 12px; border-radius:3px;
+    font-size:11px; letter-spacing:2px; font-weight:600;
+    border:1px solid rgba(80,210,255,.4); color:#5fd8ff;
+    background:rgba(6,22,40,.5); backdrop-filter:blur(4px); transition:all .2s ease;
+  }
+  #mode.rotate { color:#6dffb0; border-color:rgba(90,255,170,.55); text-shadow:0 0 10px rgba(90,255,170,.8); }
+  #mode.zoom   { color:#ffb066; border-color:rgba(255,170,90,.55); text-shadow:0 0 10px rgba(255,170,90,.8); }
+  #mode.frozen { color:#ff7a7a; border-color:rgba(255,120,120,.55); text-shadow:0 0 10px rgba(255,120,120,.8); }
+
+  #readout {
+    position:fixed; top:18px; right:22px; z-index:10; text-align:right;
+    color:#4fa8cf; font-size:11px; letter-spacing:2px; line-height:1.9; user-select:none;
+  }
+  #readout b { color:#aee9ff; font-weight:600; text-shadow:0 0 8px rgba(80,210,255,.6); margin-left:8px; }
+
+  #gestures {
+    position:fixed; top:196px; right:22px; z-index:10; text-align:right;
+    color:#6da3c4; font-size:11px; letter-spacing:1.2px; line-height:2.2; user-select:none;
+  }
+  #gestures .gt { color:#3f8fb8; font-size:9px; letter-spacing:3px; margin-bottom:2px; }
+  #gestures b { font-weight:600; }
+  #gestures .spin   b { color:#6dffb0; text-shadow:0 0 8px rgba(90,255,170,.5); }
+  #gestures .zoom   b { color:#ffb066; text-shadow:0 0 8px rgba(255,170,90,.5); }
+  #gestures .freeze b { color:#ff7a7a; text-shadow:0 0 8px rgba(255,120,120,.5); }
+  #gestures .dual   b { color:#aee9ff; }
+
+  #status {
+    position:fixed; inset:0; z-index:20; display:flex; align-items:center; justify-content:center;
+    color:#9fd4ff; font-size:15px; letter-spacing:2px; text-align:center; padding:20px;
+    background:rgba(2,3,9,.35); pointer-events:none; transition:opacity .6s ease;
+  }
+  #status.hidden { opacity:0; }
+  #status.error { color:#ff9a9a; }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="fx"></div>
+<canvas id="hand"></canvas>
+<video id="video" playsinline muted></video>
+
+<div id="hud">
+  <h1>MEMORY CORE</h1>
+  <small>NEURAL INDEX // ONLINE</small>
+  <br><span id="mode">— IDLE</span>
+</div>
+<div id="readout">
+  <div>NODES<b id="rNodes">—</b></div>
+  <div>LINKS<b id="rLinks">—</b></div>
+  <div>ACTIVITY<b id="rAct">—</b></div>
+  <div>ZOOM<b id="rZoom">—</b></div>
+  <div>SPIN<b id="rSpin">—</b></div>
+  <div>HANDS<b id="rHands">—</b></div>
+</div>
+<div id="gestures">
+  <div class="gt">GESTURES</div>
+  <div class="spin">✋ open-hand slide — <b>SPIN</b></div>
+  <div class="zoom">🤏 pinch close / spread — <b>ZOOM</b></div>
+  <div class="freeze">✊ fist — <b>FREEZE</b></div>
+  <div class="dual">🖐🖐 two hands — <b>R SPIN · L ZOOM</b></div>
+  <div class="dual">release — <b>INERTIA</b></div>
+</div>
+<div id="status">Initializing…</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+/* ============================== helpers ============================== */
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp  = (a, b, t) => a + (b - a) * t;
+const $ = (id) => document.getElementById(id);
+const statusEl = $("status"), modeEl = $("mode");
+function setStatus(msg, isError = false) {
+  statusEl.textContent = msg;
+  statusEl.classList.toggle("error", isError);
+  statusEl.classList.toggle("hidden", !msg);
+}
+
+/* ============================== three.js scene ============================== */
+const renderer = new THREE.WebGLRenderer({ canvas: $("scene"), antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x020308);
+const camera = new THREE.PerspectiveCamera(58, 1, 0.1, 3000);
+const world = new THREE.Group();     // rotated by hand gestures
+scene.add(world);
+
+/* ---- neural sphere: nodes ---- */
+const NODE_COUNT = 1500, RADIUS = 11;
+const nodePos = new Float32Array(NODE_COUNT * 3);
+const nodePhase = new Float32Array(NODE_COUNT);
+const energy = new Float32Array(NODE_COUNT);
+const isMem = new Uint8Array(NODE_COUNT);
+{
+  const ga = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < NODE_COUNT; i++) {
+    const y = 1 - (i / (NODE_COUNT - 1)) * 2;
+    const r = Math.sqrt(Math.max(0, 1 - y * y));
+    const th = ga * i;
+    const jitter = 0.97 + Math.random() * 0.06;
+    nodePos[i*3]   = Math.cos(th) * r * RADIUS * jitter;
+    nodePos[i*3+1] = y * RADIUS * jitter;
+    nodePos[i*3+2] = Math.sin(th) * r * RADIUS * jitter;
+    nodePhase[i] = Math.random() * Math.PI * 2;
+  }
+}
+const nodeColor = new Float32Array(NODE_COUNT * 3);
+const nodeSize  = new Float32Array(NODE_COUNT);
+const nodeGeo = new THREE.BufferGeometry();
+nodeGeo.setAttribute("position", new THREE.BufferAttribute(nodePos, 3));
+nodeGeo.setAttribute("aColor",   new THREE.BufferAttribute(nodeColor, 3));
+nodeGeo.setAttribute("aSize",    new THREE.BufferAttribute(nodeSize, 1));
+const nodeMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uPx: { value: 540 } },
+  vertexShader: `
+    attribute vec3 aColor; attribute float aSize;
+    varying vec3 vColor; uniform float uPx;
+    void main() {
+      vColor = aColor;
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = aSize * (uPx / -mv.z);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    varying vec3 vColor;
+    void main() {
+      float d = length(gl_PointCoord - vec2(0.5));
+      float a = pow(smoothstep(0.5, 0.0, d), 1.6);
+      gl_FragColor = vec4(vColor, a);
+    }`
+});
+world.add(new THREE.Points(nodeGeo, nodeMat));
+
+/* ---- connections (k nearest neighbours) ---- */
+const edges = [];
+{
+  const seen = new Set();
+  for (let i = 0; i < NODE_COUNT; i++) {
+    const dists = [];
+    for (let j = 0; j < NODE_COUNT; j++) {
+      if (i === j) continue;
+      const dx = nodePos[i*3]-nodePos[j*3], dy = nodePos[i*3+1]-nodePos[j*3+1], dz = nodePos[i*3+2]-nodePos[j*3+2];
+      dists.push([dx*dx + dy*dy + dz*dz, j]);
+    }
+    dists.sort((a, b) => a[0] - b[0]);
+    for (let k = 0; k < 3; k++) {
+      const j = dists[k][1];
+      const key = i < j ? i * NODE_COUNT + j : j * NODE_COUNT + i;
+      if (!seen.has(key)) { seen.add(key); edges.push([i, j]); }
+    }
+  }
+}
+const adj = Array.from({ length: NODE_COUNT }, () => []);
+for (const [a, b] of edges) { adj[a].push(b); adj[b].push(a); }
+
+const edgePos = new Float32Array(edges.length * 6);
+const edgeCol = new Float32Array(edges.length * 6);
+edges.forEach(([a, b], e) => {
+  edgePos.set([nodePos[a*3], nodePos[a*3+1], nodePos[a*3+2], nodePos[b*3], nodePos[b*3+1], nodePos[b*3+2]], e * 6);
+});
+const edgeGeo = new THREE.BufferGeometry();
+edgeGeo.setAttribute("position", new THREE.BufferAttribute(edgePos, 3));
+edgeGeo.setAttribute("color",    new THREE.BufferAttribute(edgeCol, 3));
+world.add(new THREE.LineSegments(edgeGeo, new THREE.LineBasicMaterial({
+  vertexColors: true, transparent: true, opacity: 0.9,
+  blending: THREE.AdditiveBlending, depthWrite: false
+})));
+
+/* ---- firing waves ---- */
+const activations = [];
+let nextFire = 0.3;
+function fireWave(now) {
+  const start = (Math.random() * NODE_COUNT) | 0;
+  const visited = new Uint8Array(NODE_COUNT);
+  visited[start] = 1;
+  let frontier = [start];
+  activations.push({ i: start, t: now });
+  for (let depth = 1; depth <= 6; depth++) {
+    const next = [];
+    for (const n of frontier)
+      for (const m of adj[n])
+        if (!visited[m]) { visited[m] = 1; next.push(m); activations.push({ i: m, t: now + depth * 0.075 }); }
+    frontier = next;
+    if (!frontier.length) break;
+  }
+}
+
+/* ---- holo wireframe shell + gyro rings ---- */
+function circlePoints(r, segments, axis) { // axis: 'xz' | 'xy'
+  const pts = [];
+  for (let s = 0; s <= segments; s++) {
+    const a = (s / segments) * Math.PI * 2;
+    pts.push(axis === "xz" ? new THREE.Vector3(Math.cos(a)*r, 0, Math.sin(a)*r)
+                           : new THREE.Vector3(Math.cos(a)*r, Math.sin(a)*r, 0));
+  }
+  return pts;
+}
+{
+  const shell = new THREE.Group();
+  const mat = new THREE.LineBasicMaterial({ color: 0x2fd8ff, transparent: true, opacity: 0.07, depthWrite: false });
+  const R2 = 12.4;
+  for (let k = 0; k < 6; k++) {  // longitudes
+    const g = new THREE.BufferGeometry().setFromPoints(circlePoints(R2, 64, "xy"));
+    const line = new THREE.Line(g, mat);
+    line.rotation.y = (k / 6) * Math.PI;
+    shell.add(line);
+  }
+  for (const lat of [-0.6, 0, 0.6]) { // latitudes
+    const r = Math.cos(Math.asin(lat)) * R2;
+    const g = new THREE.BufferGeometry().setFromPoints(circlePoints(r, 64, "xz"));
+    const line = new THREE.Line(g, mat);
+    line.position.y = lat * R2;
+    shell.add(line);
+  }
+  world.add(shell);
+}
+const ringMat = new THREE.LineBasicMaterial({ color: 0x3fe0ff, transparent: true, opacity: 0.28, depthWrite: false, blending: THREE.AdditiveBlending });
+const gyroA = new THREE.Line(new THREE.BufferGeometry().setFromPoints(circlePoints(15.2, 96, "xz")), ringMat);
+const gyroB = new THREE.Line(new THREE.BufferGeometry().setFromPoints(circlePoints(16.6, 96, "xz")), ringMat.clone());
+gyroB.material.opacity = 0.16;
+gyroB.material.color.set(0xffa54d);
+scene.add(gyroA, gyroB);
+
+/* ---- inner dust + core glow ---- */
+const inner = new THREE.Group();
+world.add(inner);
+{
+  const n = 340, p = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const r = Math.pow(Math.random(), 0.6) * 7.2;
+    const th = Math.random() * Math.PI * 2, ph = Math.acos(2 * Math.random() - 1);
+    p[i*3] = r * Math.sin(ph) * Math.cos(th);
+    p[i*3+1] = r * Math.cos(ph);
+    p[i*3+2] = r * Math.sin(ph) * Math.sin(th);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(p, 3));
+  inner.add(new THREE.Points(g, new THREE.PointsMaterial({
+    color: 0x2a9fd6, size: 1.0, sizeAttenuation: true, transparent: true,
+    opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false
+  })));
+}
+function glowTexture() {
+  const c = document.createElement("canvas"); c.width = c.height = 256;
+  const g = c.getContext("2d");
+  const grad = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  grad.addColorStop(0.0, "rgba(150,235,255,1)");
+  grad.addColorStop(0.25, "rgba(50,170,230,0.45)");
+  grad.addColorStop(0.6, "rgba(20,90,170,0.12)");
+  grad.addColorStop(1.0, "rgba(0,0,0,0)");
+  g.fillStyle = grad; g.fillRect(0, 0, 256, 256);
+  return new THREE.CanvasTexture(c);
+}
+const coreMat = new THREE.SpriteMaterial({
+  map: glowTexture(), color: 0x33bbee, transparent: true, opacity: 0.3,
+  blending: THREE.AdditiveBlending, depthWrite: false
+});
+const core = new THREE.Sprite(coreMat);
+core.scale.set(30, 30, 1);
+world.add(core);
+
+/* ---- starfield: real star sprites (glow core + cross flare, twinkle) ---- */
+const starUniforms = { uPx: { value: 540 }, uTime: { value: 0 } };
+{
+  const n = 2400;
+  const p = new Float32Array(n * 3), c = new Float32Array(n * 3);
+  const sz = new Float32Array(n), ph = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const r = 220 + Math.random() * 640;
+    const th = Math.random() * Math.PI * 2, phi = Math.acos(2 * Math.random() - 1);
+    p[i*3] = r * Math.sin(phi) * Math.cos(th);
+    p[i*3+1] = r * Math.cos(phi);
+    p[i*3+2] = r * Math.sin(phi) * Math.sin(th);
+    const t = Math.random();
+    if (t < 0.7)       { c[i*3] = 0.7;  c[i*3+1] = 0.85; c[i*3+2] = 1.0; }
+    else if (t < 0.92) { c[i*3] = 1.0;  c[i*3+1] = 1.0;  c[i*3+2] = 1.0; }
+    else               { c[i*3] = 1.0;  c[i*3+1] = 0.78; c[i*3+2] = 0.5; }
+    const dim = 0.4 + Math.random() * 0.6;
+    c[i*3] *= dim; c[i*3+1] *= dim; c[i*3+2] *= dim;
+    sz[i] = Math.random() < 0.82 ? 2.5 + Math.random() * 3.5   // distant dots
+                                 : 9 + Math.random() * 13;     // bright stars w/ flare
+    ph[i] = Math.random() * Math.PI * 2;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(p, 3));
+  g.setAttribute("aColor",   new THREE.BufferAttribute(c, 3));
+  g.setAttribute("aSize",    new THREE.BufferAttribute(sz, 1));
+  g.setAttribute("aPhase",   new THREE.BufferAttribute(ph, 1));
+  const starMat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    uniforms: starUniforms,
+    vertexShader: `
+      attribute vec3 aColor; attribute float aSize; attribute float aPhase;
+      varying vec3 vColor;
+      uniform float uPx; uniform float uTime;
+      void main() {
+        float tw = 0.7 + 0.3 * sin(uTime * (1.0 + fract(aPhase) * 1.6) + aPhase * 7.0);
+        vColor = aColor * tw;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * (0.85 + 0.3 * tw) * (uPx / -mv.z);
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: `
+      varying vec3 vColor;
+      void main() {
+        vec2 uv = gl_PointCoord - vec2(0.5);
+        float d = length(uv);
+        float core = pow(smoothstep(0.5, 0.0, d), 3.0);
+        float rx = pow(max(0.0, 1.0 - abs(uv.y) * 16.0), 2.0) * pow(max(0.0, 1.0 - abs(uv.x) * 2.1), 3.0);
+        float ry = pow(max(0.0, 1.0 - abs(uv.x) * 16.0), 2.0) * pow(max(0.0, 1.0 - abs(uv.y) * 2.1), 3.0);
+        float b = core + (rx + ry) * 0.85;
+        gl_FragColor = vec4(vColor * b, b);
+      }`
+  });
+  const stars = new THREE.Points(g, starMat);
+  scene.add(stars);
+  stars.onBeforeRender = () => {}; // rotation handled in loop via reference
+  window.__stars = stars;
+}
+
+/* ---- highlighted "memory" nodes (gold accents, no labels) ---- */
+for (let k = 0; k < 14; k++) isMem[Math.floor((k + 0.5) * NODE_COUNT / 14)] = 1;
+
+/* ============================== gesture engine ============================== */
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]
+];
+const COLORS = { idle: "#4fd8ff", rotate: "#52ffa8", zoom: "#ffa54d", frozen: "#ff6a6a" };
+const ROT_GAIN = 3.1, ZOOM_EXP = 1.35;
+
+let camDist = 34, camDistTarget = 34;
+const rotVel = { x: 0, y: 0.12 };
+const AUTO_SPIN = { x: 0, y: 0.12 };
+let frozen = false;
+let rotState = "idle";          // idle | rotate
+let zoomOn = false;
+const trail = [];
+
+// per-hand slots keyed by user side ("left"/"right")
+const slots = {
+  left:  { seen: -10, palm: null, vel: { x: 0, y: 0 }, prevPinch: null, lm: null, notOpenSince: -1 },
+  right: { seen: -10, palm: null, vel: { x: 0, y: 0 }, prevPinch: null, lm: null, notOpenSince: -1 }
+};
+const dist2d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function handFeatures(lm) {
+  const scale = dist2d(lm[0], lm[9]) || 1e-4;
+  const pinch = dist2d(lm[4], lm[8]) / scale;
+  let ext = 0;
+  for (const [tip, pip] of [[8,6],[12,10],[16,14],[20,18]])
+    if (dist2d(lm[tip], lm[0]) > dist2d(lm[pip], lm[0]) * 1.12) ext++;
+  return {
+    pinch, ext,
+    isOpen: ext >= 3 && pinch > 0.7,
+    isFist: ext === 0 && pinch >= 0.45
+  };
+}
+
+function updateSlot(s, lm, now) {
+  const dt = now - s.seen;
+  const px = 1 - (lm[0].x + lm[5].x + lm[9].x + lm[17].x) / 4;   // mirrored
+  const py = (lm[0].y + lm[5].y + lm[9].y + lm[17].y) / 4;
+  if (s.palm && dt > 0 && dt < 0.25) {
+    s.vel.x = lerp(s.vel.x, (px - s.palm.x) / dt, 0.35);
+    s.vel.y = lerp(s.vel.y, (py - s.palm.y) / dt, 0.35);
+  }
+  s.palm = { x: px, y: py };
+  s.lm = lm;
+  s.seen = now;
+}
+
+function runRotate(s, f, now) {
+  if (zoomOn && s === activeZoomSlot) return;      // this hand is busy zooming
+  if (f.isFist) {
+    frozen = true;
+    rotState = "idle";
+    return;
+  }
+  if (f.isOpen) {
+    rotState = "rotate";
+    frozen = false;
+    s.notOpenSince = -1;
+    rotVel.y = lerp(rotVel.y, clamp(s.vel.x * ROT_GAIN, -3.4, 3.4), 0.3);
+    rotVel.x = lerp(rotVel.x, clamp(s.vel.y * ROT_GAIN, -3.4, 3.4), 0.3);
+  } else if (rotState === "rotate") {
+    if (s.notOpenSince < 0) s.notOpenSince = now;
+    if (now - s.notOpenSince > 0.15) rotState = "idle";
+  }
+}
+
+let activeZoomSlot = null;
+function runZoom(s, f) {
+  if (!zoomOn) {
+    // engage only on a clear pinch with fingers curled (not an opening hand)
+    if (f.pinch < 0.40 && f.ext <= 1) {
+      zoomOn = true;
+      activeZoomSlot = s;
+      s.prevPinch = f.pinch;
+    }
+    return;
+  }
+  if (s !== activeZoomSlot) return;
+  // ---- instant release when the hand starts opening (fixes zoom-vs-rotate conflict)
+  if (f.ext >= 3 || f.pinch > 1.35) {
+    zoomOn = false;
+    activeZoomSlot = null;
+    s.prevPinch = null;
+    return;
+  }
+  if (f.ext <= 2 && s.prevPinch !== null && Math.abs(f.pinch - s.prevPinch) > 0.006) {
+    // rate-capped so a fast hand-opening motion can't slam the zoom
+    const factor = clamp(Math.pow(s.prevPinch / Math.max(f.pinch, 0.02), ZOOM_EXP), 0.93, 1.075);
+    camDistTarget = clamp(camDistTarget * factor, 15, 95);
+    s.prevPinch = f.pinch;
+  }
+}
+
+function analyzeFrame(res, now) {
+  const found = [];
+  const hd = res.handedness || res.handednesses;
+  res.landmarks.forEach((lm, i) => {
+    const label = hd && hd[i] && hd[i][0] ? hd[i][0].categoryName : null;
+    let side;
+    if (label) side = label === "Left" ? "right" : "left";   // selfie-mirrored
+    else side = (1 - lm[9].x) < 0.5 ? "left" : "right";
+    found.push({ lm, side });
+  });
+  // avoid both hands landing in one slot
+  if (found.length === 2 && found[0].side === found[1].side)
+    found[1].side = found[0].side === "left" ? "right" : "left";
+
+  const dual = found.length >= 2;
+  // roles lock in dual mode: if the rotate-hand was mid-zoom, release it
+  if (dual && zoomOn && activeZoomSlot === slots.right) {
+    zoomOn = false; activeZoomSlot = null; slots.right.prevPinch = null;
+  }
+  for (const h of found) {
+    const s = slots[h.side];
+    updateSlot(s, h.lm, now);
+    const f = handFeatures(h.lm);
+    s.features = f;
+    if (dual) {   // locked roles: right spins / freezes, left zooms
+      if (h.side === "right") runRotate(s, f, now);
+      else runZoom(s, f);
+    } else {      // single hand does everything
+      runZoom(s, f);
+      if (!zoomOn || activeZoomSlot !== s) runRotate(s, f, now);
+    }
+  }
+}
+
+/* ============================== hand overlay ============================== */
+const handCanvas = $("hand");
+const hctx = handCanvas.getContext("2d");
+const video = $("video");
+
+function toScreen(lm) {
+  const W = handCanvas.width, H = handCanvas.height;
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+  const sc = Math.max(W / vw, H / vh);
+  const dw = vw * sc, dh = vh * sc;
+  return { x: (W - dw) / 2 + (1 - lm.x) * dw, y: (H - dh) / 2 + lm.y * dh };
+}
+
+function drawOneHand(s, color, now, showPinchRing, showTrail) {
+  const pts = s.lm.map(toScreen);
+  if (showTrail && s.palm) {
+    const c = toScreen({ x: 1 - s.palm.x, y: s.palm.y });
+    trail.push({ x: c.x, y: c.y, t: now });
+  }
+  hctx.save();
+  hctx.shadowColor = color;
+  hctx.shadowBlur = 16;
+  hctx.strokeStyle = color;
+  hctx.fillStyle = color;
+  hctx.lineWidth = 2.5;
+  hctx.lineCap = "round";
+  hctx.globalAlpha = 0.9;
+  for (const [a, b] of HAND_CONNECTIONS) {
+    hctx.beginPath(); hctx.moveTo(pts[a].x, pts[a].y); hctx.lineTo(pts[b].x, pts[b].y); hctx.stroke();
+  }
+  for (let i = 0; i < pts.length; i++) {
+    hctx.beginPath();
+    hctx.arc(pts[i].x, pts[i].y, [4,8,12,16,20].includes(i) ? 5 : 3.2, 0, Math.PI * 2);
+    hctx.fill();
+  }
+  hctx.fillStyle = "#ffffff";
+  hctx.shadowBlur = 8;
+  for (const i of [4, 8, 12, 16, 20]) {
+    hctx.beginPath(); hctx.arc(pts[i].x, pts[i].y, 2, 0, Math.PI * 2); hctx.fill();
+  }
+  if (showPinchRing) {
+    const t4 = pts[4], t8 = pts[8];
+    const mx = (t4.x + t8.x) / 2, my = (t4.y + t8.y) / 2;
+    const r = Math.max(12, Math.hypot(t4.x - t8.x, t4.y - t8.y) / 2);
+    hctx.strokeStyle = color;
+    hctx.setLineDash([6, 7]);
+    hctx.lineWidth = 1.8;
+    hctx.beginPath(); hctx.arc(mx, my, r, 0, Math.PI * 2); hctx.stroke();
+    hctx.setLineDash([]);
+    hctx.beginPath(); hctx.moveTo(t4.x, t4.y); hctx.lineTo(t8.x, t8.y); hctx.stroke();
+  }
+  hctx.restore();
+}
+
+function drawHands(now) {
+  hctx.clearRect(0, 0, handCanvas.width, handCanvas.height);
+  while (trail.length && now - trail[0].t > 0.55) trail.shift();
+  if (trail.length > 1) {
+    for (let i = 1; i < trail.length; i++) {
+      hctx.strokeStyle = `rgba(82,255,168,${(i / trail.length) * 0.5})`;
+      hctx.lineWidth = 2 + 6 * (i / trail.length);
+      hctx.lineCap = "round";
+      hctx.beginPath();
+      hctx.moveTo(trail[i-1].x, trail[i-1].y);
+      hctx.lineTo(trail[i].x, trail[i].y);
+      hctx.stroke();
+    }
+  }
+  for (const side of ["left", "right"]) {
+    const s = slots[side];
+    if (!s.lm || now - s.seen > 0.3) continue;
+    const zooming = zoomOn && activeZoomSlot === s;
+    const rotating = rotState === "rotate" && !zooming;
+    const fisted = s.features && s.features.isFist && !zooming;
+    const color = zooming ? COLORS.zoom : fisted ? COLORS.frozen : rotating ? COLORS.rotate : COLORS.idle;
+    drawOneHand(s, color, now, zooming, rotating);
+  }
+}
+
+/* ============================== mediapipe init ============================== */
+let tracker = null, lastVideoTime = -1;
+
+async function initTracking() {
+  setStatus("Loading hand-tracking model…");
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const opts = (delegate) => ({
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate
+    },
+    runningMode: "VIDEO",
+    numHands: 2,
+    minHandDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+  });
+  try { tracker = await HandLandmarker.createFromOptions(vision, opts("GPU")); }
+  catch { tracker = await HandLandmarker.createFromOptions(vision, opts("CPU")); }
+
+  setStatus("Requesting camera…");
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: 640, height: 480, facingMode: "user" }
+  });
+  video.srcObject = stream;
+  await video.play();
+  setStatus("");
+}
+initTracking().catch((err) => {
+  const msg = err && err.name === "NotAllowedError"
+    ? "Camera permission denied — allow camera access for this page and reload."
+    : "Hand tracking failed to start: " + (err && err.message ? err.message : err) +
+      " — the scene still runs, but without gesture control.";
+  setStatus(msg, true);
+});
+
+/* ============================== main loop ============================== */
+const clock = { last: performance.now() / 1000, elapsed: 0 };
+let hudTimer = 0;
+
+function resize() {
+  const W = window.innerWidth, H = window.innerHeight;
+  renderer.setSize(W, H);
+  camera.aspect = W / H;
+  camera.updateProjectionMatrix();
+  const px = H * 0.5 * renderer.getPixelRatio();
+  nodeMat.uniforms.uPx.value = px;
+  starUniforms.uPx.value = px;
+  handCanvas.width = W;
+  handCanvas.height = H;
+}
+window.addEventListener("resize", resize);
+resize();
+fireWave(0); fireWave(0.15);
+$("rNodes").textContent = NODE_COUNT;
+$("rLinks").textContent = edges.length;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now() / 1000;
+  const dt = clamp(now - clock.last, 0.001, 0.05);
+  clock.last = now;
+  clock.elapsed += dt;
+  const t = clock.elapsed;
+
+  /* --- hand detection --- */
+  if (tracker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    let res = null;
+    try { res = tracker.detectForVideo(video, performance.now()); } catch { /* skip frame */ }
+    if (res && res.landmarks && res.landmarks.length) analyzeFrame(res, now);
+  }
+  const anyHand = now - Math.max(slots.left.seen, slots.right.seen) < 0.35;
+  if (!anyHand) {
+    rotState = "idle";
+    if (zoomOn && activeZoomSlot && now - activeZoomSlot.seen > 0.35) { zoomOn = false; activeZoomSlot = null; }
+  }
+  if (zoomOn && activeZoomSlot && now - activeZoomSlot.seen > 0.35) { zoomOn = false; activeZoomSlot = null; }
+
+  /* --- HUD mode chip --- */
+  const parts = [];
+  if (rotState === "rotate") parts.push("⟲ SPIN");
+  if (zoomOn) parts.push("⤢ ZOOM");
+  if (!parts.length && frozen) parts.push("❄ FROZEN");
+  modeEl.textContent = parts.length ? parts.join(" · ") : "— IDLE";
+  modeEl.className = zoomOn ? "zoom" : rotState === "rotate" ? "rotate" : frozen ? "frozen" : "";
+
+  /* --- firing waves --- */
+  nextFire -= dt;
+  if (nextFire <= 0) { fireWave(t); nextFire = 0.2 + Math.random() * 0.5; }
+  for (let i = activations.length - 1; i >= 0; i--) {
+    if (activations[i].t <= t) {
+      energy[activations[i].i] = 1;
+      activations[i] = activations[activations.length - 1];
+      activations.pop();
+    }
+  }
+  const decay = Math.exp(-dt * 2.4);
+  let activity = 0;
+
+  /* --- node colors / sizes (cyan base, orange firing, gold memory nodes) --- */
+  for (let i = 0; i < NODE_COUNT; i++) {
+    energy[i] *= decay;
+    const e = Math.min(energy[i], 1.2);
+    activity += e;
+    const b = 0.55 + 0.45 * Math.sin(t * 1.6 + nodePhase[i]);
+    let r = 0.07 * b + e * 0.95;
+    let g = 0.42 * b + e * 0.52;
+    let bl = 0.72 * b + e * 0.22;
+    let size = 0.48 + 0.16 * b + 1.3 * e;
+    if (isMem[i]) { r += 0.3; g += 0.24; bl += 0.05; size += 0.55; }
+    nodeColor[i*3] = r; nodeColor[i*3+1] = g; nodeColor[i*3+2] = bl;
+    nodeSize[i] = size;
+  }
+  activity /= NODE_COUNT;
+  nodeGeo.attributes.aColor.needsUpdate = true;
+  nodeGeo.attributes.aSize.needsUpdate = true;
+
+  /* --- edge colors: dim cyan -> orange signal --- */
+  for (let e = 0; e < edges.length; e++) {
+    const [a, b] = edges[e];
+    const s = Math.min(Math.max(energy[a], energy[b]), 1);
+    const r = 0.02 + s * 0.8, g = 0.1 + s * 0.34, bl = 0.18 + s * 0.08;
+    edgeCol[e*6] = r;   edgeCol[e*6+1] = g; edgeCol[e*6+2] = bl;
+    edgeCol[e*6+3] = r; edgeCol[e*6+4] = g; edgeCol[e*6+5] = bl;
+  }
+  edgeGeo.attributes.color.needsUpdate = true;
+  coreMat.opacity = 0.2 + activity * 2.0;
+
+  /* --- rotation: gesture / inertia / frozen --- */
+  if (rotState !== "rotate") {
+    const target = frozen ? { x: 0, y: 0 } : AUTO_SPIN;
+    const k = 1 - Math.exp(-dt * (frozen ? 6 : 0.45));
+    rotVel.x = lerp(rotVel.x, target.x, k);
+    rotVel.y = lerp(rotVel.y, target.y, k);
+  }
+  world.rotation.y += rotVel.y * dt;
+  world.rotation.x += rotVel.x * dt;
+  world.rotation.x = clamp(world.rotation.x, -1.4, 1.4);
+  inner.rotation.y -= dt * 0.1;
+  if (window.__stars) window.__stars.rotation.y += dt * 0.004;
+  gyroA.rotation.x = 0.45 + Math.sin(t * 0.3) * 0.15;
+  gyroA.rotation.z += dt * 0.25;
+  gyroB.rotation.x = -0.6;
+  gyroB.rotation.z -= dt * 0.16;
+  starUniforms.uTime.value = t;
+
+  /* --- camera: smooth 3D zoom + drift --- */
+  camDist = lerp(camDist, camDistTarget, 1 - Math.exp(-dt * 6));
+  camera.position.set(Math.sin(t * 0.13) * 0.6, Math.cos(t * 0.1) * 0.4, camDist);
+  camera.lookAt(0, 0, 0);
+
+  /* --- readouts --- */
+  hudTimer -= dt;
+  if (hudTimer <= 0) {
+    hudTimer = 0.15;
+    $("rAct").textContent = Math.min(activity * 420, 100).toFixed(0) + "%";
+    $("rZoom").textContent = (34 / camDist).toFixed(2) + "×";
+    $("rSpin").textContent = rotVel.y.toFixed(2);
+    const L = now - slots.left.seen < 0.35, R = now - slots.right.seen < 0.35;
+    $("rHands").textContent = L && R ? "R ⟲ · L ⤢" : L ? "L" : R ? "R" : "—";
+  }
+
+  renderer.render(scene, camera);
+  drawHands(now);
+}
+animate();
+</script>
+</body>
+</html>

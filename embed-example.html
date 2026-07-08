@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Portfolio — embed example</title>
+<style>
+  :root { --bg:#0a0c12; --panel:#11141d; --text:#dfe6f0; --dim:#8b95a8; --accent:#4fd8ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+    font-family:"Segoe UI", system-ui, -apple-system, sans-serif; line-height:1.6; }
+  header { padding:80px 24px 60px; text-align:center; }
+  header h1 { margin:0 0 8px; font-size:34px; letter-spacing:1px; }
+  header p { margin:0; color:var(--dim); }
+  section.project { max-width:1000px; margin:0 auto 90px; padding:0 24px; }
+  section.project h2 { font-size:24px; margin:0 0 6px; }
+  section.project .tags { color:var(--accent); font-size:13px; letter-spacing:1px; margin-bottom:14px; }
+  section.project p.desc { color:var(--dim); max-width:70ch; margin:0 0 22px; }
+
+  /* ------- this is the part that embeds the particle app ------- */
+  .demo-frame {
+    width:100%;
+    height:72vh;             /* size of the section — adjust freely */
+    min-height:420px;
+    border:1px solid #1e2635;
+    border-radius:14px;
+    overflow:hidden;
+    background:#020308;      /* matches the app background */
+  }
+  .demo-frame iframe { width:100%; height:100%; border:0; display:block; }
+  /* -------------------------------------------------------------- */
+
+  footer { padding:60px 24px; text-align:center; color:var(--dim); font-size:14px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Kaustubh — Projects</h1>
+  <p>(placeholder portfolio page demonstrating the embed)</p>
+</header>
+
+<section class="project">
+  <h2>Memory Core</h2>
+  <div class="tags">Three.js · MediaPipe · WebGL · Computer Vision</div>
+  <p class="desc">
+    A gesture-controlled neural sphere. Click "Enable hand control" inside the demo,
+    allow the camera, then spin it with an open-hand slide, zoom with a pinch,
+    freeze it with a fist.
+  </p>
+
+  <!-- allow="camera" is required, or the camera prompt never appears inside the iframe -->
+  <div class="demo-frame">
+    <iframe src="particle-light-embed.html" allow="camera" loading="lazy"
+            title="Memory Core — gesture-controlled particle sphere"></iframe>
+  </div>
+</section>
+
+<section class="project">
+  <h2>Another project</h2>
+  <div class="tags">Placeholder</div>
+  <p class="desc">Scroll test: when the demo above leaves the viewport it pauses rendering automatically.</p>
+  <div style="height:50vh; border:1px dashed #1e2635; border-radius:14px;"></div>
+</section>
+
+<footer>iframe pattern: &lt;iframe src="particle-light-embed.html" allow="camera" loading="lazy"&gt;</footer>
+
+</body>
+</html>
